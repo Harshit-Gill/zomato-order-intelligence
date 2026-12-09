@@ -7,7 +7,7 @@ anomaly detection and a recommender, an LLM support assistant, and a served,
 monitored API. All data is synthetic and produced by `data/generate_data.py`;
 no real Zomato data, policy or system is involved.
 
-> Status: Part A complete. Parts B to E are in progress; this README grows with them.
+> Status: Part A and Part B Stage 1 (ETA) complete. The rest are in progress; this README grows with them.
 
 ## Environment
 
@@ -20,6 +20,7 @@ no real Zomato data, policy or system is involved.
 |---|---|---|
 | 1 | `python data/generate_data.py` | `orders.csv rows: 12400 \| unique order_id: 12000 \| duplicates: 400` |
 | 2 | `PYTHONPATH=. python scripts/partA_clean_and_audit.py` | `Cleaned row count: 11960  (all cleaning assertions passed)` |
+| 3 | `PYTHONPATH=. python scripts/partB_eta.py` | `Chosen model: R06 lasso_gridsearch_best \| FINAL test RMSE 5.559, MAE 4.149, R2 0.8579 \| reduction vs baseline 62.3% (target 30%) -> MET` |
 
 ## Repository layout
 
