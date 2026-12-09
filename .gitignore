@@ -1,0 +1,15 @@
+# Python
+__pycache__/
+*.pyc
+# virtual environments
+.venv/
+venv/
+env/
+# Part D vector store (rebuilt by scripts/partD_build_index.py)
+chroma_store/
+# Part E prediction logs (sample lines are pasted into docs/verification_log.md)
+logs/
+# notebooks and plots are not part of the deliverable
+*.ipynb
+*.png
+.ipynb_checkpoints/
