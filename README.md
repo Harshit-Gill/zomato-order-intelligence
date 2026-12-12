@@ -7,7 +7,7 @@ anomaly detection and a recommender, an LLM support assistant, and a served,
 monitored API. All data is synthetic and produced by `data/generate_data.py`;
 no real Zomato data, policy or system is involved.
 
-> Status: Part A and Part B Stage 1 (ETA) complete; Part B Stage 2 (cancellation risk) half done. The rest are in progress; this README grows with them.
+> Status: Parts A and B complete. Parts C to E are in progress; this README grows with them.
 
 ## Environment
 
@@ -21,7 +21,8 @@ no real Zomato data, policy or system is involved.
 | 1 | `python data/generate_data.py` | `orders.csv rows: 12400 \| unique order_id: 12000 \| duplicates: 400` |
 | 2 | `PYTHONPATH=. python scripts/partA_clean_and_audit.py` | `Cleaned row count: 11960  (all cleaning assertions passed)` |
 | 3 | `PYTHONPATH=. python scripts/partB_eta.py` | `Chosen model: R06 lasso_gridsearch_best \| FINAL test RMSE 5.559, MAE 4.149, R2 0.8579 \| reduction vs baseline 62.3% (target 30%) -> MET` |
-| 4 | `PYTHONPATH=. python scripts/partB_cancel.py` | `Best approach by mean CV PR-AUC: (a) logistic regression, default (0.2601); ... -> NEAR-TIE` |
+| 4 | `PYTHONPATH=. python scripts/partB_cancel.py` | `Saved models/cancel_pipeline.joblib (3.5 KB, first step build_features) and models/cancel_threshold.json (threshold 0.12)` |
+| 5 | `PYTHONPATH=. python scripts/partB_neural.py` | `Stage 3 neural network       thr 0.59 \| PR-AUC 0.2871 \| recall 0.592 \| precision 0.190 \| cost INR 5694.0/1000` |
 
 ## Repository layout
 
