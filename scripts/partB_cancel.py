@@ -195,3 +195,162 @@ write_auto_section(REPORT, "resampling", "\n\n".join([
     "```\n" + " -> ".join(f"{n}: {type(s).__name__}" for n, s in smote_pipe.steps) + "\n```",
 ]))
 print(f"Report tables written to {REPORT}")
+
+# ==========================================================================
+# Task 13: interpretable decision tree, unpruned vs pruned
+# ==========================================================================
+from sklearn.model_selection import GridSearchCV, cross_val_predict  # noqa: E402
+from sklearn.tree import DecisionTreeClassifier, export_text  # noqa: E402
+
+
+def pr_auc_train_test(pipe):
+    return (average_precision_score(y_train, pipe.predict_proba(train)[:, 1]),
+            average_precision_score(y_test, pipe.predict_proba(test)[:, 1]))
+
+
+tree_full = make_pipeline(DecisionTreeClassifier(criterion="gini", random_state=SEED), freq_counts,
+                          linear=False).fit(train, y_train)
+full_tr, full_te = pr_auc_train_test(tree_full)
+full_depth = tree_full.named_steps["model"].get_depth()
+
+# Pruning settings are chosen by stratified CV PR-AUC on the TRAINING set (depth capped at 4
+# so the printed rules stay readable).
+prune_search = GridSearchCV(
+    make_pipeline(DecisionTreeClassifier(criterion="gini", random_state=SEED), freq_counts, linear=False),
+    {"model__max_depth": [2, 3, 4], "model__min_samples_leaf": [20, 50, 100, 200]},
+    cv=skf, scoring="average_precision", n_jobs=-1).fit(train, y_train)
+tree_pruned = prune_search.best_estimator_
+pruned_tr, pruned_te = pr_auc_train_test(tree_pruned)
+print(f"Decision tree unpruned (depth {full_depth}): PR-AUC train {full_tr:.4f}, test {full_te:.4f}, gap "
+      f"{full_tr - full_te:.4f} | pruned {prune_search.best_params_}: train {pruned_tr:.4f}, test {pruned_te:.4f}, "
+      f"gap {pruned_tr - pruned_te:.4f}")
+
+# Root-node Gini impurity by hand: 1 - sum of squared class proportions in the training labels.
+p1 = y_train.mean()
+gini_hand = 1 - (p1 ** 2 + (1 - p1) ** 2)
+gini_lib = float(tree_pruned.named_steps["model"].tree_.impurity[0])
+assert abs(gini_hand - gini_lib) < 1e-9, "root Gini mismatch"
+print(f"Root Gini by hand {gini_hand:.12f} == library {gini_lib:.12f} (difference {abs(gini_hand - gini_lib):.1e})")
+tree_names = list(tree_pruned.named_steps["prep"].get_feature_names_out())
+tree_rules = export_text(tree_pruned.named_steps["model"], feature_names=tree_names, max_depth=4, decimals=3,
+                         show_weights=True)
+
+# ==========================================================================
+# Task 14: threshold tuning by business cost, on OUT-OF-FOLD training probabilities
+# ==========================================================================
+CHOSEN_NAME = best.approach                      # chosen in task 12 by mean CV PR-AUC
+chosen_pipe = approaches[CHOSEN_NAME]
+oof_prob = cross_val_predict(chosen_pipe, train, y_train, cv=skf, method="predict_proba", n_jobs=-1)[:, 1]
+thresholds = np.round(np.arange(0.05, 0.951, 0.01), 2)
+sweep = pd.DataFrame([{"threshold": t, **threshold_metrics(y_train, oof_prob, t)} for t in thresholds])
+best_row = sweep.loc[sweep["cost_per_1000"].idxmin()]   # first (lowest) threshold on ties
+THRESHOLD = float(best_row["threshold"])
+print(f"Cost sweep on training OOF probabilities ({len(thresholds)} thresholds 0.05..0.95): best threshold "
+      f"{THRESHOLD:.2f}, OOF cost INR {best_row['cost_per_1000']:.1f} per 1,000 orders")
+
+final_cancel = clone(chosen_pipe).fit(train, y_train)   # refit on the whole training set
+prob_test = final_cancel.predict_proba(test)[:, 1]
+test_at_thr = threshold_metrics(y_test, prob_test, THRESHOLD)
+test_at_05 = threshold_metrics(y_test, prob_test, 0.5)
+test_pr_auc = float(average_precision_score(y_test, prob_test))
+test_roc_auc = float(roc_auc_score(y_test, prob_test))
+print(f"Test @ {THRESHOLD:.2f}: cost INR {test_at_thr['cost_per_1000']:.1f}/1000, recall {test_at_thr['recall']:.3f}, "
+      f"precision {test_at_thr['precision']:.3f} | test @ 0.50: cost INR {test_at_05['cost_per_1000']:.1f}/1000, "
+      f"recall {test_at_05['recall']:.3f} | test PR-AUC {test_pr_auc:.4f}")
+
+import json  # noqa: E402
+import os  # noqa: E402
+
+os.makedirs("models", exist_ok=True)
+with open("models/cancel_threshold.json", "w") as f:
+    json.dump({"threshold": THRESHOLD, "model": CHOSEN_NAME, "chosen_on": "training out-of-fold probabilities, "
+               "stratified 5-fold, seed 42", "fn_cost_inr": FN_COST, "fp_cost_inr": FP_COST,
+               "oof_cost_per_1000_inr": round(float(best_row["cost_per_1000"]), 2)}, f, indent=2)
+
+# ==========================================================================
+# Task 15: SHAP explanation of the tree-based candidate (XGBoost, approach e)
+# ==========================================================================
+import shap  # noqa: E402
+
+xgb_pipe = clone(approaches["(e) XGBoost, scale_pos_weight"]).fit(train, y_train)
+xgb_model = xgb_pipe.named_steps["model"]
+X_test_tree = xgb_pipe[:-1].transform(test)
+xgb_names = list(xgb_pipe.named_steps["prep"].get_feature_names_out())
+explainer = shap.TreeExplainer(xgb_model)
+shap_values = explainer.shap_values(X_test_tree)
+base_value = float(np.ravel(explainer.expected_value)[0])
+margin = xgb_model.predict(X_test_tree, output_margin=True)
+global_imp = (pd.Series(np.abs(shap_values).mean(axis=0), index=xgb_names)
+              .sort_values(ascending=False).head(5).rename("mean_abs_shap").reset_index()
+              .rename(columns={"index": "feature"}))
+xgb_prob = xgb_model.predict_proba(X_test_tree)[:, 1]
+order_idx = {"highest risk": int(np.argmax(xgb_prob)),
+             "near the median": int(np.argsort(xgb_prob)[len(xgb_prob) // 2]),
+             "lowest risk": int(np.argmin(xgb_prob))}
+local_rows = []
+for label, i in order_idx.items():
+    total = base_value + shap_values[i].sum()
+    assert abs(total - margin[i]) < 1e-4, f"SHAP additivity failed for {label}"
+    top = np.argsort(-np.abs(shap_values[i]))[:3]
+    local_rows.append({"order": label, "order_id": int(test.iloc[i]["order_id"]), "P(cancel)": float(xgb_prob[i]),
+                       "base value (log-odds)": base_value,
+                       **{f"top{k + 1}": f"{xgb_names[j]} ({shap_values[i][j]:+.3f})" for k, j in enumerate(top)},
+                       "base + sum(SHAP)": float(total), "raw margin": float(margin[i])})
+    print(f"SHAP {label}: order {int(test.iloc[i]['order_id'])}, base {base_value:.4f} + sum {shap_values[i].sum():.4f}"
+          f" = {total:.6f} vs margin {margin[i]:.6f} (OK)")
+local_df = pd.DataFrame(local_rows)
+order_details = test.iloc[list(order_idx.values())][["order_id", "distance_km", "rider_load", "weather",
+                                                     "payment_mode", "order_value_inr", "promo_used", "cancelled"]]
+
+# ==========================================================================
+# Task 16: save the final cancel-risk pipeline (build_features is its first step)
+# ==========================================================================
+import joblib  # noqa: E402
+
+joblib.dump(final_cancel, "models/cancel_pipeline.joblib", compress=3)
+size_kb = os.path.getsize("models/cancel_pipeline.joblib") / 1e3
+assert size_kb < 25_000
+print(f"Saved models/cancel_pipeline.joblib ({size_kb:.1f} KB, first step "
+      f"{final_cancel.steps[0][1].func.__name__}) and models/cancel_threshold.json (threshold {THRESHOLD:.2f})")
+
+# ---------------------------- report sections ----------------------------
+write_auto_section(REPORT, "tree", "\n\n".join([
+    "| tree | settings | train PR-AUC | test PR-AUC | train - test gap |\n|---|---|---|---|---|\n"
+    f"| unpruned | Gini, no depth limit (grew to depth {full_depth}) | {full_tr:.4f} | {full_te:.4f} | {full_tr - full_te:.4f} |\n"
+    f"| pruned | {prune_search.best_params_} (chosen by stratified 5-fold CV PR-AUC on train) | {pruned_tr:.4f} | "
+    f"{pruned_te:.4f} | {pruned_tr - pruned_te:.4f} |",
+    f"Root-node Gini by hand: 1 - (p0^2 + p1^2) with p1 = {p1:.6f} gives **{gini_hand:.12f}**; library "
+    f"`tree_.impurity[0]` = **{gini_lib:.12f}**; asserted equal within 1e-9.",
+    "**Pruned tree rules** (`export_text`, depth at most 4; weights are [completed, cancelled] training counts)",
+    "```\n" + tree_rules.strip() + "\n```",
+]))
+write_auto_section(REPORT, "threshold", "\n\n".join([
+    f"Chosen model from task 12: **{CHOSEN_NAME}**. Out-of-fold probabilities come from `cross_val_predict` with the "
+    f"same stratified 5-fold split on the training set. Cost per 1,000 orders = 1000 x (120 x FN + 15 x FP) / n.",
+    f"**Selected threshold: {THRESHOLD:.2f}** (lowest OOF cost, INR {best_row['cost_per_1000']:.1f} per 1,000 "
+    f"orders). Saved to `models/cancel_threshold.json`.",
+    "**Test set at the chosen threshold vs at 0.5** (the threshold was fixed before looking at the test set)",
+    md_table(pd.DataFrame([{"threshold": THRESHOLD, **test_at_thr}, {"threshold": 0.5, **test_at_05}]), floatfmt="{:.4f}"),
+    f"Test PR-AUC of the refitted model: {test_pr_auc:.4f}; ROC-AUC {test_roc_auc:.4f}. For reference, flagging no "
+    f"order costs INR {1000 * FN_COST * y_test.sum() / len(y_test):.1f} per 1,000 test orders and flagging every order "
+    f"costs INR {1000 * FP_COST * (y_test == 0).sum() / len(y_test):.1f}.",
+    "<details><summary>Full cost sweep on training out-of-fold probabilities (0.05 to 0.95, step 0.01)</summary>\n\n"
+    + md_table(sweep, floatfmt="{:.4f}") + "\n\n</details>",
+]))
+write_auto_section(REPORT, "shap", "\n\n".join([
+    "XGBoost (approach e) refitted on the whole training set; `shap.TreeExplainer` on the 2,392 preprocessed test rows.",
+    "**Global importance: top five features by mean |SHAP| (log-odds units)**",
+    md_table(global_imp),
+    "**Three test orders** (contributions in log-odds; + pushes towards cancellation)",
+    md_table(local_df),
+    "Raw inputs of those orders:", md_table(order_details.reset_index(drop=True)),
+    "Additivity `base value + sum(SHAP) == predict(X, output_margin=True)` asserted within 1e-4 for all three orders.",
+]))
+write_auto_section(REPORT, "artefact", "\n".join([
+    f"- `models/cancel_pipeline.joblib` ({size_kb:.1f} KB): {CHOSEN_NAME}, refitted on all training rows; steps "
+    + " -> ".join(f"`{n}`" for n, _ in final_cancel.steps) + "; the first step is "
+    "`FunctionTransformer(build_features, kw_args={'freq_counts': ...})`.",
+    f"- `models/cancel_threshold.json`: threshold {THRESHOLD:.2f}.",
+    "- As with every pickle, load it only from a trusted source.",
+]))
+print(f"Report tables written to {REPORT}")
